@@ -1202,6 +1202,17 @@ class APIServerAdapter(BasePlatformAdapter):
                 db = self._ensure_session_db()
                 if db is not None:
                     history = db.get_messages_as_conversation(session_id)
+                    # Port of upstream #98619/#13437: compression ends the session and
+                    # continues in a child, but clients keep re-sending the original id.
+                    # Read and bind the turn to the live continuation tip; otherwise every
+                    # turn re-forks from the stale parent and loses the turns since the
+                    # first compression. A tip with no rows yet (turn killed before its
+                    # first flush) keeps the id the client sent.
+                    tip = db.get_compression_tip(session_id)
+                    if isinstance(tip, str) and tip and tip != session_id:
+                        tip_history = db.get_messages_as_conversation(tip)
+                        if tip_history:
+                            session_id, history = tip, tip_history
             except Exception as e:
                 logger.warning("Failed to load session history for %s: %s", session_id, e)
                 history = []

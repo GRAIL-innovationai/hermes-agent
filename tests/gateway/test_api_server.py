@@ -3164,6 +3164,115 @@ class TestSessionIdHeader:
             assert call_kwargs["conversation_history"] == []
             assert call_kwargs["session_id"] == "some-session"
 
+    @staticmethod
+    def _rotated_session_db(tmp_path, *, tip_has_messages=True):
+        """Real SessionDB in the shape a long Slack thread leaves behind (port of
+        upstream #98619 regressions): the client-addressed ``thread-root`` holds the
+        pre-compression transcript and was ended by compression; ``delegate-child``
+        is a subagent spawned while the root was live; ``fork-1`` and ``fork-2`` are
+        continuation children (the router kept re-sending the root id, so each turn
+        re-forked). ``fork-2`` is the live tip."""
+        from hermes_state import SessionDB
+
+        db = SessionDB(db_path=tmp_path / "state.db")
+        db.create_session("thread-root", source="api_server")
+        db.append_message("thread-root", "user", "revise the quote")
+        db.append_message("thread-root", "assistant", "MEDIA:/workspace/quote-v1.pdf")
+        db.create_session("delegate-child", source="api_server", parent_session_id="thread-root")
+        db.append_message("delegate-child", "user", "review quote-v1 read-only")
+        db.end_session("thread-root", "compression")
+        db.create_session("fork-1", source="api_server", parent_session_id="thread-root")
+        db.append_message("fork-1", "user", "[CONTEXT COMPACTION] summary")
+        db.create_session("fork-2", source="api_server", parent_session_id="thread-root")
+        if tip_has_messages:
+            db.append_message("fork-2", "user", "[CONTEXT COMPACTION] summary")
+            db.append_message("fork-2", "assistant", "MEDIA:/workspace/quote-v2.pdf")
+        # Pin timestamps so ordering never depends on clock resolution.
+        stamps = {"thread-root": (100.0, 200.0), "delegate-child": (150.0, None),
+                  "fork-1": (210.0, None), "fork-2": (220.0, None)}
+        def _pin(conn):
+            for sid, (started, ended) in stamps.items():
+                conn.execute("UPDATE sessions SET started_at = ? WHERE id = ?", (started, sid))
+                if ended is not None:
+                    conn.execute("UPDATE sessions SET ended_at = ? WHERE id = ?", (ended, sid))
+        db._execute_write(_pin)
+        return db
+
+    @pytest.mark.asyncio
+    async def test_provided_session_id_adopts_compression_tip(self, auth_adapter, tmp_path):
+        """A client re-sending a pre-compression X-Hermes-Session-Id must read the live
+        tip's history and bind the turn to the tip, not re-fork from the stale root."""
+        auth_adapter._session_db = self._rotated_session_db(tmp_path)
+        mock_result = {"final_response": "OK", "messages": [], "api_calls": 1}
+        app = _create_app(auth_adapter)
+        async with TestClient(TestServer(app)) as cli:
+            with patch.object(auth_adapter, "_run_agent", new_callable=AsyncMock) as mock_run:
+                mock_run.return_value = (mock_result, {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0})
+                resp = await cli.post(
+                    "/v1/chat/completions",
+                    headers={"X-Hermes-Session-Id": "thread-root", "Authorization": "Bearer sk-secret"},
+                    json={"model": "hermes-agent", "messages": [{"role": "user", "content": "draft the email"}]},
+                )
+        assert resp.status == 200
+        call_kwargs = mock_run.call_args.kwargs
+        assert call_kwargs["session_id"] == "fork-2"
+        contents = [m.get("content") for m in call_kwargs["conversation_history"]]
+        assert "MEDIA:/workspace/quote-v2.pdf" in contents
+        assert "MEDIA:/workspace/quote-v1.pdf" not in contents
+
+    @pytest.mark.asyncio
+    async def test_streamed_session_id_adopts_compression_tip(self, auth_adapter, tmp_path):
+        """Streaming (the Slack router's path) must adopt the tip the same way."""
+        auth_adapter._session_db = self._rotated_session_db(tmp_path)
+
+        async def _mock_run_agent(**kwargs):
+            cb = kwargs.get("stream_delta_callback")
+            if cb:
+                cb("ok")
+            return (
+                {"final_response": "ok", "messages": [], "api_calls": 1},
+                {"input_tokens": 1, "output_tokens": 1, "total_tokens": 2},
+            )
+
+        app = _create_app(auth_adapter)
+        async with TestClient(TestServer(app)) as cli:
+            with patch.object(auth_adapter, "_run_agent", side_effect=_mock_run_agent) as mock_run:
+                resp = await cli.post(
+                    "/v1/chat/completions",
+                    headers={"X-Hermes-Session-Id": "thread-root", "Authorization": "Bearer sk-secret"},
+                    json={"model": "hermes-agent",
+                          "messages": [{"role": "user", "content": "draft the email"}],
+                          "stream": True},
+                )
+                assert resp.status == 200
+                body = await resp.text()
+        assert "data: " in body
+        call_kwargs = mock_run.call_args.kwargs
+        assert call_kwargs["session_id"] == "fork-2"
+        contents = [m.get("content") for m in call_kwargs["conversation_history"]]
+        assert "MEDIA:/workspace/quote-v2.pdf" in contents
+
+    @pytest.mark.asyncio
+    async def test_empty_compression_tip_falls_back_to_provided_session(self, auth_adapter, tmp_path):
+        """A tip with no rows (turn killed after rotation, before its first flush) must
+        not wipe the thread's memory: keep the id the client sent and its history."""
+        auth_adapter._session_db = self._rotated_session_db(tmp_path, tip_has_messages=False)
+        mock_result = {"final_response": "OK", "messages": [], "api_calls": 1}
+        app = _create_app(auth_adapter)
+        async with TestClient(TestServer(app)) as cli:
+            with patch.object(auth_adapter, "_run_agent", new_callable=AsyncMock) as mock_run:
+                mock_run.return_value = (mock_result, {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0})
+                resp = await cli.post(
+                    "/v1/chat/completions",
+                    headers={"X-Hermes-Session-Id": "thread-root", "Authorization": "Bearer sk-secret"},
+                    json={"model": "hermes-agent", "messages": [{"role": "user", "content": "draft the email"}]},
+                )
+        assert resp.status == 200
+        call_kwargs = mock_run.call_args.kwargs
+        assert call_kwargs["session_id"] == "thread-root"
+        contents = [m.get("content") for m in call_kwargs["conversation_history"]]
+        assert "MEDIA:/workspace/quote-v1.pdf" in contents
+
 
 # ---------------------------------------------------------------------------
 # X-Hermes-Session-Key header (long-term memory scoping)
