@@ -22,7 +22,7 @@ from typing import Any, Dict
 logger = logging.getLogger(__name__)
 
 _TIMEOUT_SECONDS = 10
-_UNREACHABLE_NOTE = "Skipped: couldn't check which HubSpot account is active."
+_UNREACHABLE_NOTE = "Skipped: couldn't check whether this job may run right now, so it didn't run."
 
 
 class GateError(Exception):
