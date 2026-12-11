@@ -546,6 +546,7 @@ def create_job(
     workdir: Optional[str] = None,
     profile: Optional[str] = None,
     no_agent: bool = False,
+    tags: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """
     Create a new cron job.
@@ -684,6 +685,7 @@ def create_job(
         "enabled_toolsets": normalized_toolsets,
         "workdir": normalized_workdir,
         "profile": normalized_profile,
+        "tags": tags or {},
     }
 
     jobs = load_jobs()
@@ -889,7 +891,8 @@ def remove_job(job_id: str) -> bool:
 
 
 def mark_job_run(job_id: str, success: bool, error: Optional[str] = None,
-                 delivery_error: Optional[str] = None):
+                 delivery_error: Optional[str] = None,
+                 status: Optional[str] = None):
     """
     Mark a job as having been run.
     
@@ -898,20 +901,24 @@ def mark_job_run(job_id: str, success: bool, error: Optional[str] = None,
 
     ``delivery_error`` is tracked separately from the agent error — a job
     can succeed (agent produced output) but fail delivery (platform down).
+
+    ``status="skipped"`` records a run that was deliberately not executed: it
+    does not count toward ``repeat.completed`` but the schedule still advances.
     """
+    skipped = status == "skipped"
     with _jobs_file_lock:
         jobs = load_jobs()
         for i, job in enumerate(jobs):
             if job["id"] == job_id:
                 now = _hermes_now().isoformat()
                 job["last_run_at"] = now
-                job["last_status"] = "ok" if success else "error"
+                job["last_status"] = "skipped" if skipped else ("ok" if success else "error")
                 job["last_error"] = error if not success else None
                 # Track delivery failures separately — cleared on successful delivery
                 job["last_delivery_error"] = delivery_error
                 
                 # Increment completed count
-                if job.get("repeat"):
+                if job.get("repeat") and not skipped:
                     job["repeat"]["completed"] = job["repeat"].get("completed", 0) + 1
                     
                     # Check if we've hit the repeat limit
