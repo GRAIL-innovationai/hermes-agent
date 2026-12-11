@@ -176,7 +176,8 @@ _LEGACY_HOME_TARGET_ENV_VARS = {
     "QQBOT_HOME_CHANNEL": "QQ_HOME_CHANNEL",
 }
 
-from cron.jobs import get_due_jobs, mark_job_run, save_job_output, advance_next_run
+from cron import run_gate
+from cron.jobs import get_due_jobs, mark_job_run, save_job_output, advance_next_run, pause_job
 
 # Sentinel: when a cron agent has nothing new to report, it can start its
 # response with this marker to suppress delivery.  Output is still saved
@@ -1945,7 +1946,25 @@ def tick(verbose: bool = True, adapters=None, loop=None) -> int:
 
         def _process_job(job: dict) -> bool:
             """Run one due job end-to-end: execute, save, deliver, mark."""
+            gate_started = False
             try:
+                if run_gate.enabled():
+                    decision = run_gate.before_run(job)
+                    if not decision.run:
+                        logger.info("Job '%s' skipped by run gate: %s", job["id"], decision.note)
+                        if decision.note.strip():
+                            try:
+                                _deliver_result(job, decision.note, adapters=adapters, loop=loop)
+                            except Exception as de:
+                                logger.error("Delivery of skip note failed for job %s: %s", job["id"], de)
+                        if job.get("schedule", {}).get("kind") in {"cron", "interval"}:
+                            mark_job_run(job["id"], True, status="skipped")
+                        else:
+                            # One-shot: keep the job so it can be resumed once the gate allows it.
+                            pause_job(job["id"], reason="account")
+                        return True
+                    gate_started = True
+
                 success, output, final_response, error = run_job(job)
 
                 output_file = save_job_output(job["id"], output)
@@ -1986,6 +2005,9 @@ def tick(verbose: bool = True, adapters=None, loop=None) -> int:
                 logger.error("Error processing job %s: %s", job['id'], e)
                 mark_job_run(job["id"], False, str(e))
                 return False
+            finally:
+                if gate_started:
+                    run_gate.after_run(job)
 
         # Partition due jobs: jobs with a per-job workdir and/or profile touch
         # process-global runtime state inside run_job. Workdir jobs temporarily

@@ -20,6 +20,7 @@ logger = logging.getLogger(__name__)
 # Import from cron module (will be available when properly installed)
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
+from cron import run_gate
 from cron.jobs import (
     AmbiguousJobReference,
     create_job,
@@ -404,6 +405,16 @@ def cronjob(
                             success=False,
                         )
 
+            job_tags = None
+            if run_gate.enabled():
+                try:
+                    job_tags = run_gate.create_tags()
+                except run_gate.GateError:
+                    return tool_error(
+                        "Couldn't check which HubSpot account is active, so the job wasn't created.",
+                        success=False,
+                    )
+
             job = create_job(
                 prompt=prompt or "",
                 schedule=schedule,
@@ -421,6 +432,7 @@ def cronjob(
                 workdir=_normalize_optional_job_value(workdir),
                 profile=_normalize_optional_job_value(profile),
                 no_agent=_no_agent,
+                tags=job_tags,
             )
             return json.dumps(
                 {
