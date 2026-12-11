@@ -177,7 +177,7 @@ _LEGACY_HOME_TARGET_ENV_VARS = {
 }
 
 from cron import run_gate
-from cron.jobs import get_due_jobs, mark_job_run, save_job_output, advance_next_run, pause_job
+from cron.jobs import get_due_jobs, mark_job_run, save_job_output, advance_next_run, note_gate_skip
 
 # Sentinel: when a cron agent has nothing new to report, it can start its
 # response with this marker to suppress delivery.  Output is still saved
@@ -1952,16 +1952,18 @@ def tick(verbose: bool = True, adapters=None, loop=None) -> int:
                     decision = run_gate.before_run(job)
                     if not decision.run:
                         logger.info("Job '%s' skipped by run gate: %s", job["id"], decision.note)
-                        if decision.note.strip():
+                        if job.get("schedule", {}).get("kind") in {"cron", "interval"}:
+                            notify = True
+                            mark_job_run(job["id"], True, status="skipped")
+                        else:
+                            # One-shot: stays enabled and due, so the gate is asked again next tick;
+                            # the note is posted only when it changes.
+                            notify = note_gate_skip(job["id"], decision.note)
+                        if notify and decision.note.strip():
                             try:
                                 _deliver_result(job, decision.note, adapters=adapters, loop=loop)
                             except Exception as de:
                                 logger.error("Delivery of skip note failed for job %s: %s", job["id"], de)
-                        if job.get("schedule", {}).get("kind") in {"cron", "interval"}:
-                            mark_job_run(job["id"], True, status="skipped")
-                        else:
-                            # One-shot: keep the job so it can be resumed once the gate allows it.
-                            pause_job(job["id"], reason="account")
                         return True
                     gate_started = True
 

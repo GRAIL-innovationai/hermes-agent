@@ -411,7 +411,7 @@ def cronjob(
                     job_tags = run_gate.create_tags()
                 except run_gate.GateError:
                     return tool_error(
-                        "Couldn't check which HubSpot account is active, so the job wasn't created.",
+                        "Couldn't check which account this channel is on, so the job wasn't created.",
                         success=False,
                     )
 
