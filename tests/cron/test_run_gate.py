@@ -151,7 +151,7 @@ def test_gate_unreachable_at_start_skips_with_note(gate_env):
     with patch("urllib.request.urlopen", side_effect=OSError("down")):
         run, dlv = _tick()
     run.assert_not_called()
-    assert dlv.call_args[0][1] == "Skipped: couldn't check which HubSpot account is active."
+    assert dlv.call_args[0][1] == "Skipped: couldn't check whether this job may run right now, so it didn't run."
     assert get_job(jid)["last_status"] == "skipped"
 
 
