@@ -912,6 +912,7 @@ def mark_job_run(job_id: str, success: bool, error: Optional[str] = None,
             if job["id"] == job_id:
                 now = _hermes_now().isoformat()
                 job["last_run_at"] = now
+                job.pop("gate_skip_note", None)
                 job["last_status"] = "skipped" if skipped else ("ok" if success else "error")
                 job["last_error"] = error if not success else None
                 # Track delivery failures separately — cleared on successful delivery
@@ -966,6 +967,26 @@ def mark_job_run(job_id: str, success: bool, error: Optional[str] = None,
                 return
 
         logger.warning("mark_job_run: job_id %s not found, skipping save", job_id)
+
+
+def note_gate_skip(job_id: str, note: str) -> bool:
+    """Record that the run gate skipped a one-shot job, leaving it enabled and due.
+
+    Returns True only when ``note`` differs from the one already recorded, so a
+    waiting job reports its skip once rather than on every tick.
+    """
+    with _jobs_file_lock:
+        jobs = load_jobs()
+        for job in jobs:
+            if job["id"] == job_id:
+                job["last_status"] = "skipped"
+                if job.get("gate_skip_note") == note:
+                    save_jobs(jobs)
+                    return False
+                job["gate_skip_note"] = note
+                save_jobs(jobs)
+                return True
+    return False
 
 
 def advance_next_run(job_id: str) -> bool:

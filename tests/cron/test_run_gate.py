@@ -41,13 +41,17 @@ def gate_env(monkeypatch):
     monkeypatch.setenv("HERMES_CRON_GATE_HEADERS", '{"X-Extra": "1"}')
 
 
-def _tick(job_run=(True, "out", "hello", None), deliver=None):
-    """Run tick() against the real jobs file with run/deliver stubbed."""
+def _tick(job_run=(True, "out", "hello", None), deliver=None, real_due=False):
+    """Run tick() against the real jobs file with run/deliver stubbed.
+
+    ``real_due=True`` uses the real due-job selection (enabled + next_run_at passed) instead of every job.
+    """
     from cron import scheduler
+    from cron.jobs import get_due_jobs
 
     run = MagicMock(return_value=job_run)
     dlv = deliver or MagicMock(return_value=None)
-    with patch("cron.scheduler.get_due_jobs", side_effect=lambda: load_jobs()), \
+    with patch("cron.scheduler.get_due_jobs", side_effect=get_due_jobs if real_due else (lambda: load_jobs())), \
          patch("cron.scheduler.run_job", run), \
          patch("cron.scheduler._deliver_result", dlv), \
          patch("cron.scheduler.save_job_output", return_value="/tmp/o.md"):
@@ -93,6 +97,7 @@ def test_create_fails_closed(gate_env):
         out = json.loads(cronjob(action="create", prompt="p", schedule="every 1h"))
     assert out["success"] is False
     assert "wasn't created" in out["error"]
+    assert out["error"] == "Couldn't check which account this channel is on, so the job wasn't created."
     assert load_jobs() == []
 
 
@@ -134,16 +139,62 @@ def test_skip_delivers_note_and_keeps_schedule(gate_env):
     assert after["enabled"] is True
 
 
-def test_skip_one_shot_pauses_not_removes(gate_env):
+def _gate(run, note="Skipped: x"):
+    """A urlopen stand-in: answers the start phase with ``run``/``note``, any other phase ok."""
+    def fake(req, timeout=None):
+        if json.loads(req.data).get("phase") == "start":
+            return _Resp({"ok": True, "data": {"run": run, "note": note}})
+        return _Resp({"ok": True, "data": {}})
+    return fake
+
+
+def test_skipped_one_shot_stays_due_notes_once_then_runs_once(gate_env):
     jid = _due_job(schedule="30m")
-    resp = _Resp({"ok": True, "data": {"run": False, "note": "Skipped: x"}})
-    with patch("urllib.request.urlopen", return_value=resp):
-        run, dlv = _tick()
+    due_at = get_job(jid)["next_run_at"]
+    with patch("urllib.request.urlopen", _gate(False)):
+        run, dlv = _tick(real_due=True)
+        assert dlv.call_count == 1 and dlv.call_args[0][1] == "Skipped: x"
+        job = get_job(jid)
+        assert job["enabled"] is True and job["state"] != "paused"
+        assert job["next_run_at"] == due_at and job["last_status"] == "skipped"
+        run2, dlv2 = _tick(real_due=True)  # same skip again: nothing new is posted
+        assert dlv2.call_count == 0
+        assert get_job(jid)["enabled"] is True and get_job(jid)["next_run_at"] == due_at
     run.assert_not_called()
+    run2.assert_not_called()
+    with patch("urllib.request.urlopen", _gate(True)):
+        run3, _ = _tick(real_due=True)
+        assert run3.call_count == 1
+        assert get_job(jid) is None  # a normal finished one-shot is consumed
+        run4, _ = _tick(real_due=True)  # a normal finished one-shot: never runs again
+        run4.assert_not_called()
+
+
+def test_one_shot_survives_the_gate_being_unreachable(gate_env):
+    jid = _due_job(schedule="30m")
+    with patch("urllib.request.urlopen", side_effect=OSError("down")):
+        run, dlv = _tick(real_due=True)
+        assert dlv.call_count == 1
+        run_b, dlv_b = _tick(real_due=True)
+        assert dlv_b.call_count == 0
+    run.assert_not_called()
+    run_b.assert_not_called()
+    assert get_job(jid)["enabled"] is True
+    with patch("urllib.request.urlopen", _gate(True)):
+        run_c, _ = _tick(real_due=True)
+    assert run_c.call_count == 1
+    assert get_job(jid) is None
+
+
+def test_note_gate_skip_reports_change_only():
+    from cron.jobs import note_gate_skip
+    jid = _due_job(schedule="30m")
+    assert note_gate_skip(jid, "a") is True
+    assert note_gate_skip(jid, "a") is False
+    assert note_gate_skip(jid, "b") is True
+    assert note_gate_skip("missing", "a") is False
     job = get_job(jid)
-    assert job is not None
-    assert job["state"] == "paused"
-    assert job["paused_reason"] == "account"
+    assert job["last_status"] == "skipped" and job["gate_skip_note"] == "b" and job["enabled"] is True
 
 
 def test_gate_unreachable_at_start_skips_with_note(gate_env):
